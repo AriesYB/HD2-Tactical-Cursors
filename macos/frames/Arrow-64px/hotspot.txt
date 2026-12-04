@@ -1,0 +1,1 @@
+hotspot=(4,4)  points=32  frames=1
