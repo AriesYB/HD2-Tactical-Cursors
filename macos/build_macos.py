@@ -4,7 +4,7 @@
 光标打包成 macOS Mousecape 可导入的 .cape 文件（cape 格式 v2.0，单文件 plist）。
 
 用法（在仓库根目录或本目录执行均可，需要 Pillow）：
-    python macos/build_macos.py            # 生成 .cape + 逐帧 PNG 对照
+    python macos/build_macos.py            # 生成标准版与 Tahoe 版 .cape + 逐帧 PNG 对照
     python macos/build_macos.py --zip      # 额外打包可直接传输到 Mac 的 zip
     python macos/build_macos.py --reverse  # 翻转动画帧序（默认帧 0 在顶部，
                                            # 若 Mac 实机播放方向相反时使用）
@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import plistlib
-import struct
 import sys
 import zipfile
 from io import BytesIO
@@ -44,6 +43,10 @@ STATIC_DURATION = 1.0
 CAPE_NAME = "HD2 Tactical Cursors"
 CAPE_IDENTIFIER = "local.hd2.tactical-cursors"
 CAPE_AUTHOR = "HD2 Tactical Cursors"
+CAPE_VARIANTS = {
+    False: (CAPE_NAME, CAPE_IDENTIFIER),
+    True: (f"{CAPE_NAME} - Tahoe", f"{CAPE_IDENTIFIER}.tahoe"),
+}
 
 # Windows 角色 -> macOS 光标标识符（cursorNameMap 中真实存在的键）。
 # 主体映射与 capeify 的 win2mac_cur 表一致；ArrowCtx / coregraphics.Move 为
@@ -94,6 +97,22 @@ ROLE_TO_MAC = {
     ],
     "Hand": [("com.apple.cursor.13", "链接/点按手势")],
     # NWPen / UpArrow / Pin / Person 在 macOS 无对应光标，按任务要求不重画、不映射。
+}
+
+# Tahoe 额外使用 ArrowS 和 IBeamS（Mousecape issue #287）。兼容项仅随独立
+# Tahoe 版交付，避免旧系统应用时因某个标识符注册失败而中断整套光标替换。
+# 张手、抓取、单元格和上下文菜单沿用现有角色图案，分别近似对应交互含义。
+IBEAM = "com.apple.coregraphics.IBeam"
+HORIZONTAL_IBEAM = "com.apple.cursor.26"
+TAHOE_ALIASES = {
+    "com.apple.coregraphics.ArrowS": "com.apple.coregraphics.Arrow",
+    "com.apple.coregraphics.IBeamS": IBEAM,
+    "com.apple.coregraphics.IBeamXOR": IBEAM,
+    "com.apple.cursor.11": "com.apple.coregraphics.Move",
+    "com.apple.cursor.12": "com.apple.cursor.13",
+    "com.apple.cursor.20": "com.apple.cursor.7",
+    "com.apple.cursor.24": "com.apple.coregraphics.ArrowCtx",
+    "com.apple.cursor.41": "com.apple.cursor.7",
 }
 
 # Mousecape MCDefs.m cursorMap() 全集，用于校验我们写出的标识符都真实存在。
@@ -170,29 +189,58 @@ def cursor_dict(role: str, reverse: bool) -> dict:
     }
 
 
-def cape_dictionary(reverse: bool) -> dict:
+def horizontal_ibeam(vertical: dict) -> dict:
+    """用静态 I 形文本光标生成竖排文本使用的横向版本。
+
+    输入为 cape 的单帧光标条目。逐倍率逆时针旋转，热点按逻辑点同步旋转。
+    多帧输入会报错，避免将竖向拼接的动画图当成单帧旋转。
+    """
+    if vertical["FrameCount"] != 1:
+        raise ValueError("竖排文本光标需使用单帧 I 形素材")
+    representations = []
+    for png in vertical["Representations"]:
+        with Image.open(BytesIO(png)) as image, BytesIO() as output:
+            image.transpose(Image.Transpose.ROTATE_90).save(output, format="PNG")
+            representations.append(output.getvalue())
+    return {
+        **vertical,
+        "HotSpotX": vertical["HotSpotY"],
+        "HotSpotY": vertical["PointsWide"] - vertical["HotSpotX"],
+        "PointsWide": vertical["PointsHigh"],
+        "PointsHigh": vertical["PointsWide"],
+        "Representations": representations,
+    }
+
+
+def cape_dictionary(reverse: bool, *, tahoe: bool = False) -> dict:
+    """生成指定版本的 plist 数据，reverse 仅影响原有动画角色的帧序。"""
     cursors = {}
     for role, mac_entries in ROLE_TO_MAC.items():
         data = cursor_dict(role, reverse)
         for identifier, _note in mac_entries:
             cursors[identifier] = data  # 同一角色多个标识符共用同一份光标数据
+    if tahoe:
+        cursors.update({alias: cursors[source] for alias, source in TAHOE_ALIASES.items()})
+        cursors[HORIZONTAL_IBEAM] = horizontal_ibeam(cursors[IBEAM])
+    name, identifier = CAPE_VARIANTS[tahoe]
     return {
         "Author": CAPE_AUTHOR,
-        "CapeName": CAPE_NAME,
+        "CapeName": name,
         "CapeVersion": 1.0,
         "Cloud": False,
         "Cursors": cursors,
         "HiDPI": True,
-        "Identifier": CAPE_IDENTIFIER,
+        "Identifier": identifier,
         "MinimumVersion": 2.0,
         "Version": 2.0,
     }
 
 
-def write_cape(out_dir: Path, reverse: bool) -> Path:
-    path = out_dir / "HD2 Tactical Cursors.cape"
+def write_cape(out_dir: Path, reverse: bool, *, tahoe: bool = False) -> Path:
+    """写出指定版本的可导入文件，目标目录由构建入口创建。"""
+    path = out_dir / f"{CAPE_VARIANTS[tahoe][0]}.cape"
     with open(path, "wb") as handle:
-        plistlib.dump(cape_dictionary(reverse), handle, sort_keys=True)
+        plistlib.dump(cape_dictionary(reverse, tahoe=tahoe), handle, sort_keys=True)
     return path
 
 
@@ -218,11 +266,12 @@ def write_reference_frames(out_dir: Path, reverse: bool) -> Path:
     return root
 
 
-def write_zip(out_dir: Path, cape_path: Path, doc_path: Path) -> Path:
+def write_zip(out_dir: Path, cape_paths: list[Path], doc_path: Path) -> Path:
+    """将生成的两个版本和安装说明打入传输包，文件均置于归档根目录。"""
     zip_path = out_dir / "HD2-Tactical-Cursors-macOS.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.write(cape_path, cape_path.name)
-        archive.write(doc_path, doc_path.name)
+        for path in (*cape_paths, doc_path):
+            archive.write(path, path.name)
     return zip_path
 
 
@@ -230,7 +279,8 @@ def write_zip(out_dir: Path, cape_path: Path, doc_path: Path) -> Path:
 # 校验：只核对包结构、映射、热点与帧数据，全部可在 Windows 本机完成。
 # ---------------------------------------------------------------------------
 
-def verify(cape_path: Path, reverse: bool) -> list[str]:
+def verify(cape_path: Path, reverse: bool, *, tahoe: bool = False) -> list[str]:
+    """按指定版本核对标识、热点及图像，返回可定位到光标角色的错误。"""
     errors: list[str] = []
     with open(cape_path, "rb") as handle:
         cape = plistlib.load(handle)
@@ -239,22 +289,35 @@ def verify(cape_path: Path, reverse: bool) -> list[str]:
                 "Identifier", "MinimumVersion", "Version"):
         if key not in cape:
             errors.append(f"缺少顶层键 {key}")
-    if cape.get("Identifier") in (None, ""):
-        errors.append("顶层 Identifier 不能为空（MCCursorLibrary 解析硬性要求）")
+    name, identifier = CAPE_VARIANTS[tahoe]
+    if cape.get("CapeName") != name or cape.get("Identifier") != identifier:
+        errors.append(f"主题名称或标识与 {name} 不符")
     if cape.get("MinimumVersion", 0) > 2.0:
         errors.append("MinimumVersion 超过 Mousecape 解析器版本 2.0")
     if cape.get("Version", 0) < 2.0:
         errors.append("Version 必须 >= 2.0（解析器只接受 2.0 文档）")
 
     cursors = cape.get("Cursors", {})
-    expected_roles = set(ROLE_TO_MAC)
-    covered_identifiers = {}
-    for identifier, data in cursors.items():
-        if identifier not in KNOWN_IDENTIFIERS:
+    known_identifiers = KNOWN_IDENTIFIERS | TAHOE_ALIASES.keys() if tahoe else KNOWN_IDENTIFIERS
+    for identifier in cursors:
+        if identifier not in known_identifiers:
             errors.append(f"未知光标标识符 {identifier}")
-        covered_identifiers.setdefault(identifier, data)
 
-    for role in expected_roles:
+    if tahoe:
+        for alias, source in TAHOE_ALIASES.items():
+            if alias not in cursors or cursors[alias] != cursors.get(source):
+                errors.append(f"{alias} 缺失或内容与 {source} 不一致")
+        # 用同一平台的渲染数据验证旋转结果，解码比较以兼容不同 PNG 压缩版本。
+        actual = cursors.get(HORIZONTAL_IBEAM, {})
+        expected = horizontal_ibeam(cursor_dict("IBeam", reverse))
+        actual_images = actual.get("Representations", [])
+        expected_images = expected.pop("Representations")
+        if ({key: value for key, value in actual.items() if key != "Representations"} != expected
+                or len(actual_images) != len(expected_images)
+                or any(not same_pixels(a, b) for a, b in zip(actual_images, expected_images))):
+            errors.append(f"{HORIZONTAL_IBEAM} 缺失或像素、热点与旋转结果不一致")
+
+    for role in ROLE_TO_MAC:
         entries = ROLE_TO_MAC[role]
         for identifier, _note in entries:
             if identifier not in cursors:
@@ -304,46 +367,53 @@ def verify(cape_path: Path, reverse: bool) -> list[str]:
     return errors
 
 
+def same_pixels(first: bytes, second: bytes) -> bool:
+    """比较两份 PNG 的尺寸、模式和像素，忽略编码器的压缩差异。"""
+    try:
+        with Image.open(BytesIO(first)) as a, Image.open(BytesIO(second)) as b:
+            return a.size == b.size and a.mode == b.mode and a.tobytes() == b.tobytes()
+    except OSError:
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--outdir", default=str(Path(__file__).resolve().parent))
     parser.add_argument("--zip", action="store_true", help="同时打包传输用 zip")
     parser.add_argument("--reverse", action="store_true",
                         help="翻转动画帧序（默认帧 0 在 sprite sheet 顶部）")
-    parser.add_argument("--verify", action="store_true", help="只校验已有 .cape")
+    parser.add_argument("--verify", action="store_true", help="只校验已有的两个 .cape 文件")
     args = parser.parse_args()
 
     out_dir = Path(args.outdir)
-    cape_path = out_dir / "HD2 Tactical Cursors.cape"
-
-    if args.verify:
-        errors = verify(cape_path, args.reverse)
+    if not args.verify:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    cape_paths = []
+    passed = True
+    for tahoe, (name, _) in CAPE_VARIANTS.items():
+        path = out_dir / f"{name}.cape"
+        if not args.verify:
+            path = write_cape(out_dir, args.reverse, tahoe=tahoe)
+        cape_paths.append(path)
+        if not path.is_file():
+            print(f"FAIL: 找不到 {path}")
+            passed = False
+            continue
+        errors = verify(path, args.reverse, tahoe=tahoe)
         for error in errors:
-            print("FAIL:", error)
-        print(f"校验完成：{len(cursors_in(cape_path))} 个标识符，"
+            print(f"FAIL: {path.name}：{error}")
+        print(f"校验 {path.name}：{len(cursors_in(path))} 个标识符，"
               f"{'全部通过' if not errors else f'{len(errors)} 处失败'}")
-        return 1 if errors else 0
-
-    doc_path = out_dir / "MacOS安装与还原说明.md"
-    if not doc_path.exists():
-        print("提示：尚未找到说明文档，先生成 cape 与素材。")
-
-    cape_path = write_cape(out_dir, args.reverse)
+        passed = passed and not errors
+    if not passed or args.verify:
+        return 0 if passed else 1
     frames_root = write_reference_frames(out_dir, args.reverse)
-    errors = verify(cape_path, args.reverse)
-    for error in errors:
-        print("FAIL:", error)
-    if errors:
-        return 1
-
-    zip_path = write_zip(out_dir, cape_path, doc_path) if args.zip else None
-
-    cursors = cape_dictionary(args.reverse)["Cursors"]
-    print(f"生成 {cape_path}（{cape_path.stat().st_size / 1024:.0f} KB，"
-          f"{len(cursors)} 个 macOS 光标标识符）")
     print(f"逐帧对照素材：{frames_root}")
-    if zip_path:
-        print(f"传输包：{zip_path}")
+    if args.zip:
+        doc_path = out_dir / "MacOS安装与还原说明.md"
+        if not doc_path.is_file():
+            doc_path = Path(__file__).resolve().with_name(doc_path.name)
+        print(f"传输包：{write_zip(out_dir, cape_paths, doc_path)}")
     return 0
 
 
